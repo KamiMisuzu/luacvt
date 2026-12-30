@@ -1,0 +1,11 @@
+7	11
+123
+a+b+c	2
+one
+two
+false
+false	examples/remain.lua:16: boom
+trace
+stack traceback:
+	examples/remain.lua:18: in main chunk
+15

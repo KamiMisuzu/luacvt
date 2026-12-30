@@ -1,0 +1,9 @@
+8
+7	11	9
+hello
+world
+
+closed file
+main
+true
+0

@@ -1,0 +1,12 @@
+Lua 5.4
+1	2	3
+5
+hi lua
+false	examples/full.lua:25: boom
+LUA	bcd	v-54
+1,2,3
+3	8	integer	float
+3
+true	11
+true	21
+dead
