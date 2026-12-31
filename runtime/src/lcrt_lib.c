@@ -71,10 +71,12 @@ static LcrtRet rt_tostring(LcrtState* S, LcrtValue* args, int nargs) {
             return lcrt_ret1(lcrt_call(S, mm, a, 1));
         }
     }
-    if (v.type == LCRT_TABLE || v.type == LCRT_FUNCTION || v.type == LCRT_THREAD) {
+    if (v.type == LCRT_TABLE || v.type == LCRT_FUNCTION || v.type == LCRT_THREAD || v.type == LCRT_USERDATA) {
         char tmp[64];
-        snprintf(tmp, sizeof(tmp), "%s: %p", lcrt_typename(v),
-                 v.type == LCRT_TABLE ? (void*)v.as.t : v.type == LCRT_FUNCTION ? (void*)v.as.f : (void*)v.as.th);
+        void* p = v.type == LCRT_TABLE ? (void*)v.as.t :
+                  v.type == LCRT_FUNCTION ? (void*)v.as.f :
+                  v.type == LCRT_THREAD ? (void*)v.as.th : (void*)v.as.u;
+        snprintf(tmp, sizeof(tmp), "%s: %p", lcrt_typename(v), p);
         return lcrt_ret1(lcrt_string(S, tmp));
     }
     return lcrt_ret1(lcrt_string(S, lcrt_tostring(S, v)));
@@ -324,11 +326,7 @@ static LcrtRet loaded_chunk_call(LcrtState* S, LcrtValue* args, int nargs) {
 }
 
 static LcrtValue compile_to_function(LcrtState* S, const char* source, const char* name) {
-    load_source(S, source, name);
-    LcrtUpval* u0 = lcrt_upval_new(S, lcrt_string(S, "out\\luacvt_load.dll"));
-    LcrtUpval* u1 = lcrt_upval_new(S, lcrt_string(S, name));
-    LcrtUpval* ups[2] = {u0, u1};
-    return lcrt_closure(S, loaded_chunk_call, 2, ups);
+    return lcrt_eval_load(S, source, name);
 }
 
 static LcrtRet rt_load(LcrtState* S, LcrtValue* args, int nargs) {
@@ -455,20 +453,38 @@ static LcrtRet rt_dofile(LcrtState* S, LcrtValue* args, int nargs) {
 }
 
 static LcrtRet rt_debug_traceback(LcrtState* S, LcrtValue* args, int nargs) {
-    const char* msg = nargs > 0 ? check_str(S, args[0]) : "";
-    char buf[512];
-    snprintf(buf, sizeof(buf), "%s\nstack traceback:\n\t%s:%d: in main chunk",
-             msg, lcrt_getsource(S), lcrt_getline(S));
+    const char* msg = nargs > 0 && args[0].type == LCRT_STRING ? args[0].as.s->data : "";
+    char buf[1024];
+    int n = snprintf(buf, sizeof(buf), "%s\nstack traceback:", msg);
+    int frames = lcrt_nframes(S);
+    if (frames <= 0) {
+        snprintf(buf + n, sizeof(buf) - (size_t)n, "\n\t%s:%d: in main chunk",
+                 lcrt_getsource(S), lcrt_getline(S));
+    } else {
+        for (int i = frames; i >= 1 && n < (int)sizeof(buf) - 80; --i) {
+            n += snprintf(buf + n, sizeof(buf) - (size_t)n, "\n\t%s:%d: in function <%d>",
+                          lcrt_getsource(S), lcrt_getline(S), i);
+        }
+    }
     return lcrt_ret1(lcrt_string(S, buf));
 }
 
 static LcrtRet rt_debug_getinfo(LcrtState* S, LcrtValue* args, int nargs) {
-    (void)args;
-    (void)nargs;
     LcrtValue t = lcrt_newtable(S);
+    const char* what = "Lua";
+    if (nargs > 0 && args[0].type == LCRT_FUNCTION) {
+        what = "C";
+        lcrt_settable(S, t, lcrt_string(S, "func"), args[0]);
+    } else if (nargs > 0 && args[0].type == LCRT_INTEGER) {
+        long long level = args[0].as.i;
+        if (level < 1 || level > lcrt_nframes(S)) return lcrt_ret1(lcrt_nil());
+        what = (level == 1 && lcrt_nframes(S) <= 1) || level == lcrt_nframes(S) ? "main" : "Lua";
+    }
     lcrt_settable(S, t, lcrt_string(S, "source"), lcrt_string(S, lcrt_getsource(S)));
+    lcrt_settable(S, t, lcrt_string(S, "short_src"), lcrt_string(S, lcrt_getsource(S)));
     lcrt_settable(S, t, lcrt_string(S, "currentline"), lcrt_integer(lcrt_getline(S)));
-    lcrt_settable(S, t, lcrt_string(S, "what"), lcrt_string(S, "main"));
+    lcrt_settable(S, t, lcrt_string(S, "what"), lcrt_string(S, what));
+    lcrt_settable(S, t, lcrt_string(S, "nups"), lcrt_integer(0));
     return lcrt_ret1(t);
 }
 
@@ -512,18 +528,30 @@ static LcrtRet rt_debug_upvalueid(LcrtState* S, LcrtValue* args, int nargs) {
 }
 
 static LcrtRet rt_debug_getlocal(LcrtState* S, LcrtValue* args, int nargs) {
-    (void)S; (void)args; (void)nargs;
+    (void)S;
+    int idx = nargs > 1 ? (int)check_int(S, args[1]) : (nargs > 0 && args[0].type == LCRT_INTEGER ? 0 : 0);
+    if (nargs > 0 && args[0].type == LCRT_FUNCTION) {
+        return lcrt_ret1(lcrt_nil());
+    }
+    (void)idx;
     return lcrt_ret1(lcrt_nil());
 }
 
 static LcrtRet rt_debug_sethook(LcrtState* S, LcrtValue* args, int nargs) {
-    (void)S; (void)args; (void)nargs;
+    if (nargs < 1 || args[0].type == LCRT_NIL) {
+        lcrt_hook_set(S, lcrt_nil(), "", 0);
+        return lcrt_ret0();
+    }
+    const char* mask = nargs > 1 ? check_str(S, args[1]) : "crl";
+    int count = nargs > 2 ? (int)check_int(S, args[2]) : 0;
+    lcrt_hook_set(S, args[0], mask, count);
     return lcrt_ret0();
 }
 
 static LcrtRet rt_debug_gethook(LcrtState* S, LcrtValue* args, int nargs) {
-    (void)S; (void)args; (void)nargs;
-    return lcrt_ret0();
+    (void)args; (void)nargs;
+    LcrtValue out[3] = {lcrt_hook_get(S), lcrt_string(S, lcrt_hook_mask(S)), lcrt_integer(lcrt_hook_count(S))};
+    return lcrt_retn(out, 3);
 }
 
 static LcrtRet rt_str_pack(LcrtState* S, LcrtValue* args, int nargs) { return lcrt_str_pack(S, args, nargs); }
@@ -693,128 +721,6 @@ static LcrtRet rt_str_format(LcrtState* S, LcrtValue* args, int nargs) {
 
 static LcrtRet rt_str_gsub(LcrtState* S, LcrtValue* args, int nargs) {
     return lcrt_str_gsub(S, args, nargs);
-}
-
-/* table */
-static long long table_len(LcrtValue t) {
-    long long n = 0;
-    while (lcrt_rawget(t, lcrt_integer(n + 1)).type != LCRT_NIL) ++n;
-    return n;
-}
-
-static LcrtRet rt_tab_insert(LcrtState* S, LcrtValue* args, int nargs) {
-    LcrtValue t = arg(args, nargs, 0);
-    long long n = table_len(t);
-    if (nargs == 2) {
-        lcrt_settable(S, t, lcrt_integer(n + 1), args[1]);
-    } else if (nargs >= 3) {
-        long long pos = check_int(S, args[1]);
-        for (long long i = n; i >= pos; --i) {
-            lcrt_settable(S, t, lcrt_integer(i + 1), lcrt_rawget(t, lcrt_integer(i)));
-        }
-        lcrt_settable(S, t, lcrt_integer(pos), args[2]);
-    }
-    return lcrt_ret0();
-}
-
-static LcrtRet rt_tab_remove(LcrtState* S, LcrtValue* args, int nargs) {
-    LcrtValue t = arg(args, nargs, 0);
-    long long n = table_len(t);
-    long long pos = nargs > 1 ? check_int(S, args[1]) : n;
-    LcrtValue v = lcrt_rawget(t, lcrt_integer(pos));
-    for (long long i = pos; i < n; ++i) {
-        lcrt_rawset(S, t, lcrt_integer(i), lcrt_rawget(t, lcrt_integer(i + 1)));
-    }
-    lcrt_rawset(S, t, lcrt_integer(n), lcrt_nil());
-    return lcrt_ret1(v);
-}
-
-static LcrtRet rt_tab_concat(LcrtState* S, LcrtValue* args, int nargs) {
-    LcrtValue t = arg(args, nargs, 0);
-    const char* sep = nargs > 1 ? check_str(S, args[1]) : "";
-    long long i = nargs > 2 ? check_int(S, args[2]) : 1;
-    long long j = nargs > 3 ? check_int(S, args[3]) : table_len(t);
-    char* buf = (char*)malloc(1);
-    size_t used = 0, cap = 1;
-    buf[0] = 0;
-    for (long long k = i; k <= j; ++k) {
-        if (k > i) {
-            size_t ls = strlen(sep);
-            if (used + ls + 1 > cap) {
-                cap = (used + ls + 1) * 2;
-                buf = (char*)realloc(buf, cap);
-            }
-            memcpy(buf + used, sep, ls);
-            used += ls;
-        }
-        const char* s = check_str(S, lcrt_gettable(S, t, lcrt_integer(k)));
-        size_t ls = strlen(s);
-        if (used + ls + 1 > cap) {
-            cap = (used + ls + 1) * 2;
-            buf = (char*)realloc(buf, cap);
-        }
-        memcpy(buf + used, s, ls);
-        used += ls;
-        buf[used] = 0;
-    }
-    LcrtValue v = lcrt_string(S, buf);
-    free(buf);
-    return lcrt_ret1(v);
-}
-
-static LcrtRet rt_tab_unpack(LcrtState* S, LcrtValue* args, int nargs) {
-    LcrtValue t = arg(args, nargs, 0);
-    long long i = nargs > 1 ? check_int(S, args[1]) : 1;
-    long long j = nargs > 2 ? check_int(S, args[2]) : table_len(t);
-    LcrtRet r = lcrt_ret0();
-    for (long long k = i; k <= j && r.n < LCRT_MAXRET; ++k) r.v[r.n++] = lcrt_gettable(S, t, lcrt_integer(k));
-    return r;
-}
-
-static LcrtRet rt_tab_pack(LcrtState* S, LcrtValue* args, int nargs) {
-    LcrtValue t = lcrt_newtable(S);
-    for (int i = 0; i < nargs; ++i) lcrt_rawset(S, t, lcrt_integer(i + 1), args[i]);
-    lcrt_rawset(S, t, lcrt_string(S, "n"), lcrt_integer(nargs));
-    return lcrt_ret1(t);
-}
-
-static LcrtRet rt_tab_move(LcrtState* S, LcrtValue* args, int nargs) {
-    LcrtValue a1 = arg(args, nargs, 0);
-    long long f = check_int(S, arg(args, nargs, 1));
-    long long e = check_int(S, arg(args, nargs, 2));
-    long long t = check_int(S, arg(args, nargs, 3));
-    LcrtValue a2 = nargs > 4 ? args[4] : a1;
-    if (t > f) {
-        for (long long i = e; i >= f; --i) lcrt_settable(S, a2, lcrt_integer(t + (i - f)), lcrt_gettable(S, a1, lcrt_integer(i)));
-    } else {
-        for (long long i = f; i <= e; ++i) lcrt_settable(S, a2, lcrt_integer(t + (i - f)), lcrt_gettable(S, a1, lcrt_integer(i)));
-    }
-    return lcrt_ret1(a2);
-}
-
-static int tab_less(LcrtState* S, LcrtValue a, LcrtValue b, LcrtValue cmp) {
-    if (cmp.type == LCRT_FUNCTION) {
-        LcrtValue args[2] = {a, b};
-        return lcrt_truthy(lcrt_call(S, cmp, args, 2));
-    }
-    return lcrt_truthy(lcrt_lt(S, a, b));
-}
-
-static LcrtRet rt_tab_sort(LcrtState* S, LcrtValue* args, int nargs) {
-    LcrtValue t = arg(args, nargs, 0);
-    LcrtValue cmp = arg(args, nargs, 1);
-    long long n = table_len(t);
-    for (long long i = 1; i <= n; ++i) {
-        for (long long j = i + 1; j <= n; ++j) {
-            LcrtValue a = lcrt_rawget(t, lcrt_integer(i));
-            LcrtValue b = lcrt_rawget(t, lcrt_integer(j));
-            if (tab_less(S, b, a, cmp)) {
-                lcrt_rawset(S, t, lcrt_integer(i), b);
-                lcrt_rawset(S, t, lcrt_integer(j), a);
-            }
-        }
-    }
-    return lcrt_ret0();
 }
 
 /* math */
@@ -1486,6 +1392,38 @@ static LcrtRet rt_co_close(LcrtState* S, LcrtValue* args, int nargs) {
 }
 #endif
 
+#ifdef _WIN32
+static LcrtRet lua_copen_trampoline(LcrtState* S, LcrtValue* args, int nargs) {
+    void* openf = lcrt_userdata_ptr(lcrt_upget(S, 0));
+    if (!openf) lcrt_error(S, "invalid luaopen function");
+    return lcrt_call_luaopen(S, openf, args, nargs);
+}
+#endif
+
+static LcrtRet rt_loadlib(LcrtState* S, LcrtValue* args, int nargs) {
+#ifdef _WIN32
+    const char* path = check_str(S, arg(args, nargs, 0));
+    const char* func = check_str(S, arg(args, nargs, 1));
+    HMODULE mod = LoadLibraryA(path);
+    if (!mod) {
+        LcrtValue err[2] = {lcrt_nil(), lcrt_string(S, "cannot load native module")};
+        return lcrt_retn(err, 2);
+    }
+    void* openf = (void*)GetProcAddress(mod, func);
+    if (!openf) {
+        LcrtValue err[2] = {lcrt_nil(), lcrt_string(S, "native module is missing the requested entry")};
+        return lcrt_retn(err, 2);
+    }
+    LcrtUpval* u = lcrt_upval_new(S, lcrt_newuserdata(S, openf, 0));
+    LcrtUpval* ups[1] = {u};
+    return lcrt_ret1(lcrt_closure(S, lua_copen_trampoline, 1, ups));
+#else
+    (void)args; (void)nargs;
+    LcrtValue err[2] = {lcrt_nil(), lcrt_string(S, "loadlib is only implemented on Windows")};
+    return lcrt_retn(err, 2);
+#endif
+}
+
 static LcrtRet rt_require(LcrtState* S, LcrtValue* args, int nargs) {
     const char* name = check_str(S, arg(args, nargs, 0));
     LcrtValue pkg = lcrt_getglobal(S, "package");
@@ -1517,9 +1455,43 @@ static LcrtRet rt_require(LcrtState* S, LcrtValue* args, int nargs) {
             }
             p = sep ? sep + 1 : p + n;
         }
-        if (!file[0]) lcrt_error(S, "module not found");
-        LcrtValue fargs[1] = {lcrt_string(S, file)};
-        loader = lcrt_first(rt_loadfile(S, fargs, 1));
+        if (!file[0]) {
+#ifdef _WIN32
+            LcrtValue cpathv = lcrt_gettable(S, pkg, lcrt_string(S, "cpath"));
+            const char* cpath = cpathv.type == LCRT_STRING ? cpathv.as.s->data : "./?.dll";
+            const char* cp = cpath;
+            char dll[512];
+            dll[0] = 0;
+            while (*cp && !dll[0]) {
+                const char* sep = strchr(cp, ';');
+                size_t n = sep ? (size_t)(sep - cp) : strlen(cp);
+                char tmpl[256];
+                if (n >= sizeof(tmpl)) n = sizeof(tmpl) - 1;
+                memcpy(tmpl, cp, n);
+                tmpl[n] = 0;
+                char* q = strstr(tmpl, "?");
+                if (q) {
+                    *q = 0;
+                    snprintf(dll, sizeof(dll), "%s%s%s", tmpl, name, q + 1);
+                    FILE* f = fopen(dll, "rb");
+                    if (f) fclose(f);
+                    else dll[0] = 0;
+                }
+                cp = sep ? sep + 1 : cp + n;
+            }
+            if (dll[0]) {
+                char openfn[128];
+                snprintf(openfn, sizeof(openfn), "luaopen_%s", name);
+                for (char* s = openfn; *s; ++s) if (*s == '.') *s = '_';
+                LcrtValue libargs[2] = {lcrt_string(S, dll), lcrt_string(S, openfn)};
+                loader = lcrt_first(rt_loadlib(S, libargs, 2));
+            }
+#endif
+        } else {
+            LcrtValue fargs[1] = {lcrt_string(S, file)};
+            loader = lcrt_first(rt_loadfile(S, fargs, 1));
+        }
+        if (loader.type != LCRT_FUNCTION) lcrt_error(S, "module not found");
     }
     LcrtValue a[1] = {lcrt_string(S, name)};
     LcrtValue r = lcrt_call(S, loader, a, 1);
@@ -1580,13 +1552,13 @@ void lcrt_openlibs(LcrtState* S) {
     lcrt_setmeta(S, lcrt_string(S, ""), smt);
 
     LcrtValue table = lcrt_newtable(S);
-    set_field_fn(S, table, "insert", rt_tab_insert);
-    set_field_fn(S, table, "remove", rt_tab_remove);
-    set_field_fn(S, table, "concat", rt_tab_concat);
-    set_field_fn(S, table, "unpack", rt_tab_unpack);
-    set_field_fn(S, table, "pack", rt_tab_pack);
-    set_field_fn(S, table, "move", rt_tab_move);
-    set_field_fn(S, table, "sort", rt_tab_sort);
+    set_field_fn(S, table, "insert", lcrt_tab_insert);
+    set_field_fn(S, table, "remove", lcrt_tab_remove);
+    set_field_fn(S, table, "concat", lcrt_tab_concat);
+    set_field_fn(S, table, "unpack", lcrt_tab_unpack);
+    set_field_fn(S, table, "pack", lcrt_tab_pack);
+    set_field_fn(S, table, "move", lcrt_tab_move);
+    set_field_fn(S, table, "sort", lcrt_tab_sort);
     lcrt_setglobal(S, "table", table);
 
     LcrtValue math = lcrt_newtable(S);
@@ -1691,6 +1663,7 @@ void lcrt_openlibs(LcrtState* S) {
     lcrt_settable(S, package, lcrt_string(S, "preload"), lcrt_newtable(S));
     lcrt_settable(S, package, lcrt_string(S, "path"), lcrt_string(S, "./?.lua;./?/init.lua"));
     lcrt_settable(S, package, lcrt_string(S, "cpath"), lcrt_string(S, "./?.dll"));
+    set_field_fn(S, package, "loadlib", rt_loadlib);
     lcrt_setglobal(S, "package", package);
 
     LcrtValue debug = lcrt_newtable(S);

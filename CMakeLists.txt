@@ -26,9 +26,18 @@ target_include_directories(luacvt PRIVATE
 add_library(lcrt STATIC
     runtime/src/lcrt.c
     runtime/src/lcrt_lib.c
+    runtime/src/lcrt_tablib.c
     runtime/src/lcrt_pat.c
     runtime/src/lcrt_pack.c
+    runtime/src/lcrt_eval.c
+    runtime/src/lcrt_luaapi.c
     runtime/src/lcrt_host.c
+    third_party/lua-5.4.7/src/ltablib.c
+    third_party/lua-5.4.7/src/lstrlib.c
+    third_party/lua-5.4.7/src/lmathlib.c
+    third_party/lua-5.4.7/src/lutf8lib.c
+    third_party/lua-5.4.7/src/loslib.c
+    third_party/lua-5.4.7/src/lbaselib.c
 )
 target_include_directories(lcrt PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime/include

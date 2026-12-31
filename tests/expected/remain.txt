@@ -7,5 +7,8 @@ false
 false	examples/remain.lua:16: boom
 trace
 stack traceback:
-	examples/remain.lua:18: in main chunk
+	examples/remain.lua:18: in function <4>
+	examples/remain.lua:18: in function <3>
+	examples/remain.lua:18: in function <2>
+	examples/remain.lua:18: in function <1>
 15

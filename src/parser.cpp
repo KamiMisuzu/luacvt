@@ -207,18 +207,21 @@ void Parser::parse_function_body(FunctionBody& fn, bool is_method) {
     if (is_method) {
         fn.is_method = true;
         fn.params.push_back("self");
+        fn.param_attrs.push_back(LocalAttr::None);
     }
     if (!check(TokenKind::RParen)) {
         if (match(TokenKind::Dots)) {
             fn.is_vararg = true;
         } else {
             fn.params.push_back(consume(TokenKind::Name, "expected parameter").lexeme);
+            fn.param_attrs.push_back(parse_attribute());
             while (match(TokenKind::Comma)) {
                 if (match(TokenKind::Dots)) {
                     fn.is_vararg = true;
                     break;
                 }
                 fn.params.push_back(consume(TokenKind::Name, "expected parameter").lexeme);
+                fn.param_attrs.push_back(parse_attribute());
             }
         }
     }

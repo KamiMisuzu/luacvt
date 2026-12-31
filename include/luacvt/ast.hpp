@@ -109,12 +109,14 @@ struct UpvalDesc {
     std::string name;
     bool instack = true;
     int index = 0;
+    bool is_const = false;
 };
 
 struct FunctionBody {
     SourceLoc loc;
     std::string name;
     std::vector<std::string> params;
+    std::vector<LocalAttr> param_attrs;
     bool is_vararg = false;
     bool is_method = false;
     std::unique_ptr<Block> body;
@@ -123,6 +125,8 @@ struct FunctionBody {
     std::vector<char> captured;
     std::vector<UpvalDesc> upvalues;
     std::vector<InferType> local_types;
+    InferType ret_type = InferType::Unknown;
+    int spec = 0;
     bool has_goto = false;
 };
 

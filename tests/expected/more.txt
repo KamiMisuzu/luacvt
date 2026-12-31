@@ -4,6 +4,6 @@ hello
 world
 
 closed file
-main
+Lua
 true
 0

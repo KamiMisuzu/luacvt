@@ -70,7 +70,7 @@ def main() -> int:
         cxx_objects.append(obj)
 
     rt_objs = []
-    for src_name in ("lcrt.c", "lcrt_lib.c", "lcrt_pat.c", "lcrt_pack.c", "lcrt_host.c"):
+    for src_name in ("lcrt.c", "lcrt_lib.c", "lcrt_tablib.c", "lcrt_pat.c", "lcrt_pack.c", "lcrt_eval.c", "lcrt_host.c"):
         obj = BUILD / (Path(src_name).stem + ".o")
         run([
             cc, "-std=c99", "-O0", "-g", "-Wall", "-Wextra",

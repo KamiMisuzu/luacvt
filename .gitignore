@@ -6,6 +6,7 @@ out/
 *.obj
 *.exe
 *.dll
+*.luacvt.c
 *.ilk
 *.pdb
 .vs/
@@ -18,5 +19,9 @@ cmake_install.cmake
 __pycache__/
 *.pyc
 moddemo.lua
+nativedemo.dll
+luacapi.dll
+lua54.dll
+liblua54.a
 third_party/lua547.exe
 third_party/*.tar.gz

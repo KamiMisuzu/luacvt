@@ -17,7 +17,8 @@ typedef enum LcrtType {
     LCRT_STRING,
     LCRT_TABLE,
     LCRT_FUNCTION,
-    LCRT_THREAD
+    LCRT_THREAD,
+    LCRT_USERDATA
 } LcrtType;
 
 typedef struct LcrtString LcrtString;
@@ -25,6 +26,7 @@ typedef struct LcrtTable LcrtTable;
 typedef struct LcrtClosure LcrtClosure;
 typedef struct LcrtUpval LcrtUpval;
 typedef struct LcrtThread LcrtThread;
+typedef struct LcrtUserdata LcrtUserdata;
 typedef struct LcrtState LcrtState;
 typedef struct LcrtValue LcrtValue;
 typedef struct LcrtRet LcrtRet;
@@ -41,6 +43,7 @@ struct LcrtValue {
         LcrtTable* t;
         LcrtClosure* f;
         LcrtThread* th;
+        LcrtUserdata* u;
     } as;
 };
 
@@ -69,6 +72,14 @@ LcrtValue lcrt_function(LcrtCFunc f);
 LcrtValue lcrt_closure(LcrtState* S, LcrtCFunc f, int nup, LcrtUpval** ups);
 LcrtValue lcrt_current_func(LcrtState* S);
 LcrtValue lcrt_newtable(LcrtState* S);
+LcrtValue lcrt_newuserdata(LcrtState* S, void* ptr, size_t size);
+LcrtValue lcrt_newlightuserdata(LcrtState* S, void* ptr);
+void* lcrt_userdata_ptr(LcrtValue v);
+int lcrt_userdata_is_light(LcrtValue v);
+int lcrt_userdata_nuv(LcrtValue v);
+LcrtValue lcrt_userdata_uv(LcrtValue v, int n);
+int lcrt_userdata_setuv(LcrtValue v, int n, LcrtValue uv);
+void lcrt_userdata_set_gc(LcrtValue v, void (*gc)(void* ptr));
 LcrtUpval* lcrt_upval_new(LcrtState* S, LcrtValue v);
 
 LcrtRet lcrt_ret0(void);
@@ -108,6 +119,13 @@ LcrtValue lcrt_getglobal(LcrtState* S, const char* name);
 void lcrt_setglobal(LcrtState* S, const char* name, LcrtValue v);
 LcrtValue lcrt_gettable(LcrtState* S, LcrtValue table, LcrtValue key);
 void lcrt_settable(LcrtState* S, LcrtValue table, LcrtValue key, LcrtValue value);
+long long lcrt_geti_i(LcrtState* S, LcrtValue table, long long key);
+void lcrt_seti_i(LcrtState* S, LcrtValue table, long long key, long long value);
+double lcrt_geti_n(LcrtState* S, LcrtValue table, long long key);
+void lcrt_seti_n(LcrtState* S, LcrtValue table, long long key, double value);
+void lcrt_seti_s(LcrtState* S, LcrtValue table, long long key, LcrtValue value);
+LcrtValue lcrt_table_concat(LcrtState* S, LcrtValue table, const char* sep, long long i, long long j);
+LcrtValue lcrt_table_concatv(LcrtState* S, LcrtValue table, LcrtValue sep, long long i, long long j);
 LcrtValue lcrt_rawget(LcrtValue table, LcrtValue key);
 void lcrt_rawset(LcrtState* S, LcrtValue table, LcrtValue key, LcrtValue value);
 LcrtValue lcrt_call(LcrtState* S, LcrtValue fn, LcrtValue* args, int nargs);
@@ -177,6 +195,11 @@ void lcrt_register_module(LcrtState* S, const char* name, LcrtCFunc f);
 LcrtClosure* lcrt_std(LcrtState* S, int id);
 void lcrt_stdlib_set(LcrtState* S, int id, LcrtClosure* cl);
 void lcrt_refresh_stdlib(LcrtState* S);
+void lcrt_hook_set(LcrtState* S, LcrtValue hook, const char* mask, int count);
+LcrtValue lcrt_hook_get(LcrtState* S);
+const char* lcrt_hook_mask(LcrtState* S);
+int lcrt_hook_count(LcrtState* S);
+int lcrt_nframes(LcrtState* S);
 
 #ifdef __cplusplus
 }

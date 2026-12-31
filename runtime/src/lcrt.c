@@ -29,6 +29,7 @@ struct LcrtState {
     LcrtClosure* closures;
     LcrtUpval* upvals;
     LcrtThread* threads;
+    LcrtUserdata* userdata;
     LcrtTable* meta_string;
     LcrtTable* meta_number;
     LcrtTable* meta_bool;
@@ -58,6 +59,11 @@ struct LcrtState {
     size_t gc_thresh;
     int gc_busy;
     LcrtClosure* stdlib[192];
+    LcrtValue hook;
+    char hook_mask[8];
+    int hook_count;
+    int hook_left;
+    int hook_busy;
 };
 
 static void maybe_gc(LcrtState* S);
@@ -82,7 +88,25 @@ static void* xrealloc(void* p, size_t n) {
 }
 
 void lcrt_setsource(LcrtState* S, const char* source) { if (S) S->source = source; }
-void lcrt_setline(LcrtState* S, int line) { if (S) S->line = line; }
+void lcrt_setline(LcrtState* S, int line) {
+    if (!S) return;
+    S->line = line;
+    if (S->hook_busy || S->hook.type != LCRT_FUNCTION) return;
+    int fire = 0;
+    if (strchr(S->hook_mask, 'l')) fire = 1;
+    if (S->hook_count > 0) {
+        S->hook_left--;
+        if (S->hook_left <= 0) {
+            S->hook_left = S->hook_count;
+            if (strchr(S->hook_mask, 'c')) fire = 1;
+        }
+    }
+    if (!fire) return;
+    S->hook_busy = 1;
+    LcrtValue args[2] = {lcrt_string(S, strchr(S->hook_mask, 'l') ? "line" : "count"), lcrt_integer(line)};
+    lcrt_call(S, S->hook, args, strchr(S->hook_mask, 'l') ? 2 : 1);
+    S->hook_busy = 0;
+}
 const char* lcrt_getsource(LcrtState* S) { return S && S->source ? S->source : "?"; }
 int lcrt_getline(LcrtState* S) { return S ? S->line : 0; }
 
@@ -357,7 +381,12 @@ LcrtValue lcrt_newtable(LcrtState* S) {
     maybe_gc(S);
     LcrtTable* t = (LcrtTable*)xmalloc(sizeof(LcrtTable));
     t->array = NULL;
+    t->iarray = NULL;
+    t->farray = NULL;
+    t->sarray = NULL;
     t->narray = 0;
+    t->acap = 0;
+    t->akind = 0;
     t->buckets = NULL;
     t->nbuckets = 0;
     t->nentries = 0;
@@ -370,6 +399,60 @@ LcrtValue lcrt_newtable(LcrtState* S) {
     v.type = LCRT_TABLE;
     v.as.t = t;
     return v;
+}
+
+LcrtValue lcrt_newuserdata(LcrtState* S, void* ptr, size_t size) {
+    maybe_gc(S);
+    LcrtUserdata* u = (LcrtUserdata*)xmalloc(sizeof(LcrtUserdata));
+    u->ptr = ptr;
+    u->size = size;
+    u->meta = NULL;
+    u->gc = NULL;
+    u->uv = NULL;
+    u->nuv = 0;
+    u->marked = 0;
+    u->light = 0;
+    u->next = S->userdata;
+    S->userdata = u;
+    note_alloc(S, sizeof(LcrtUserdata) + size);
+    LcrtValue v = lcrt_nil();
+    v.type = LCRT_USERDATA;
+    v.as.u = u;
+    return v;
+}
+
+LcrtValue lcrt_newlightuserdata(LcrtState* S, void* ptr) {
+    LcrtValue v = lcrt_newuserdata(S, ptr, 0);
+    if (v.as.u) v.as.u->light = 1;
+    return v;
+}
+
+void* lcrt_userdata_ptr(LcrtValue v) {
+    return v.type == LCRT_USERDATA && v.as.u ? v.as.u->ptr : NULL;
+}
+
+int lcrt_userdata_is_light(LcrtValue v) {
+    return v.type == LCRT_USERDATA && v.as.u && v.as.u->light;
+}
+
+int lcrt_userdata_nuv(LcrtValue v) {
+    return v.type == LCRT_USERDATA && v.as.u ? v.as.u->nuv : 0;
+}
+
+LcrtValue lcrt_userdata_uv(LcrtValue v, int n) {
+    if (v.type != LCRT_USERDATA || !v.as.u || n < 1 || n > v.as.u->nuv) return lcrt_nil();
+    return v.as.u->uv[n - 1];
+}
+
+int lcrt_userdata_setuv(LcrtValue v, int n, LcrtValue uv) {
+    if (v.type != LCRT_USERDATA || !v.as.u || n < 1 || n > v.as.u->nuv) return 0;
+    lcrt_escape(uv);
+    v.as.u->uv[n - 1] = uv;
+    return 1;
+}
+
+void lcrt_userdata_set_gc(LcrtValue v, void (*gc)(void* ptr)) {
+    if (v.type == LCRT_USERDATA && v.as.u) v.as.u->gc = gc;
 }
 
 int lcrt_truthy(LcrtValue v) {
@@ -390,6 +473,7 @@ const char* lcrt_typename(LcrtValue v) {
         case LCRT_TABLE: return "table";
         case LCRT_FUNCTION: return "function";
         case LCRT_THREAD: return "thread";
+        case LCRT_USERDATA: return "userdata";
     }
     return "nil";
 }
@@ -448,6 +532,9 @@ int lcrt_rawequal(LcrtValue a, LcrtValue b) {
         case LCRT_TABLE: return a.as.t == b.as.t;
         case LCRT_FUNCTION: return a.as.f == b.as.f;
         case LCRT_THREAD: return a.as.th == b.as.th;
+        case LCRT_USERDATA:
+            if (a.as.u && b.as.u && a.as.u->light && b.as.u->light) return a.as.u->ptr == b.as.u->ptr;
+            return a.as.u == b.as.u;
         default: return 0;
     }
 }
@@ -459,6 +546,7 @@ static LcrtTable* metatable_of(LcrtState* S, LcrtValue v) {
     if (v.type == LCRT_BOOL) return S->meta_bool;
     if (v.type == LCRT_NIL) return S->meta_nil;
     if (v.type == LCRT_FUNCTION) return S->meta_func;
+    if (v.type == LCRT_USERDATA && v.as.u) return v.as.u->meta;
     return NULL;
 }
 
@@ -489,6 +577,7 @@ static unsigned hash_value(LcrtValue k) {
         case LCRT_TABLE: return (unsigned)((uintptr_t)k.as.t >> 3);
         case LCRT_FUNCTION: return (unsigned)((uintptr_t)k.as.f >> 3);
         case LCRT_THREAD: return (unsigned)((uintptr_t)k.as.th >> 3);
+        case LCRT_USERDATA: return (unsigned)((uintptr_t)k.as.u >> 3);
         default: return 0;
     }
 }
@@ -547,7 +636,146 @@ static void table_hash_insert(LcrtState* S, LcrtTable* t, LcrtValue key, LcrtVal
     note_alloc(S, sizeof(LcrtPair));
 }
 
+static LcrtValue table_array_get(LcrtTable* t, int idx) {
+    if (!t || idx < 1 || idx > t->narray) return lcrt_nil();
+    if (t->akind == 1) return t->iarray ? lcrt_integer(t->iarray[idx - 1]) : lcrt_nil();
+    if (t->akind == 2) return t->farray ? lcrt_float(t->farray[idx - 1]) : lcrt_nil();
+    if (t->akind == 3) {
+        LcrtValue v = lcrt_nil();
+        if (t->sarray && t->sarray[idx - 1]) {
+            v.type = LCRT_STRING;
+            v.as.s = t->sarray[idx - 1];
+        }
+        return v;
+    }
+    return t->array ? t->array[idx - 1] : lcrt_nil();
+}
+
+static void table_to_boxed(LcrtState* S, LcrtTable* t) {
+    if (!t || t->akind == 0) return;
+    int n = t->narray;
+    LcrtValue* neu = (LcrtValue*)xmalloc(sizeof(LcrtValue) * (size_t)(n ? n : 1));
+    for (int i = 0; i < n; ++i) neu[i] = table_array_get(t, i + 1);
+    free(t->iarray);
+    free(t->farray);
+    free(t->sarray);
+    t->iarray = NULL;
+    t->farray = NULL;
+    t->sarray = NULL;
+    t->array = neu;
+    t->akind = 0;
+    t->acap = n;
+    note_alloc(S, sizeof(LcrtValue) * (size_t)n);
+}
+
+static void table_ensure_compact(LcrtState* S, LcrtTable* t, int n, int kind) {
+    if (n <= t->acap && t->akind == kind) {
+        if (n > t->narray) t->narray = n;
+        return;
+    }
+    int ncap = t->acap ? t->acap : 4;
+    while (ncap < n) ncap *= 2;
+    if (kind == 1) {
+        long long* neu = (long long*)xmalloc(sizeof(long long) * (size_t)ncap);
+        for (int i = 0; i < t->narray; ++i) neu[i] = t->iarray ? t->iarray[i] : 0;
+        free(t->iarray);
+        t->iarray = neu;
+        note_alloc(S, sizeof(long long) * (size_t)ncap);
+    } else if (kind == 2) {
+        double* neu = (double*)xmalloc(sizeof(double) * (size_t)ncap);
+        for (int i = 0; i < t->narray; ++i) {
+            if (t->akind == 1 && t->iarray) neu[i] = (double)t->iarray[i];
+            else neu[i] = t->farray ? t->farray[i] : 0;
+        }
+        free(t->iarray);
+        free(t->farray);
+        t->iarray = NULL;
+        t->farray = neu;
+        note_alloc(S, sizeof(double) * (size_t)ncap);
+    } else if (kind == 3) {
+        LcrtString** neu = (LcrtString**)xmalloc(sizeof(LcrtString*) * (size_t)ncap);
+        for (int i = 0; i < ncap; ++i) neu[i] = (i < t->narray && t->sarray) ? t->sarray[i] : NULL;
+        free(t->sarray);
+        t->sarray = neu;
+        note_alloc(S, sizeof(LcrtString*) * (size_t)ncap);
+    }
+    t->akind = (unsigned char)kind;
+    t->acap = ncap;
+    if (n > t->narray) t->narray = n;
+}
+
+static int table_array_set(LcrtState* S, LcrtTable* t, int idx, LcrtValue value) {
+    if (value.type == LCRT_NIL) {
+        if (t->akind != 0) table_to_boxed(S, t);
+        return 0;
+    }
+    if (t->akind == 0 && t->narray == 0 && t->nentries == 0) {
+        if (value.type == LCRT_INTEGER && idx == 1) {
+            table_ensure_compact(S, t, 1, 1);
+            t->iarray[0] = value.as.i;
+            return 1;
+        }
+        if (value.type == LCRT_FLOAT && idx == 1) {
+            table_ensure_compact(S, t, 1, 2);
+            t->farray[0] = value.as.n;
+            return 1;
+        }
+        if (value.type == LCRT_STRING && idx == 1) {
+            table_ensure_compact(S, t, 1, 3);
+            t->sarray[0] = value.as.s;
+            return 1;
+        }
+    }
+    if (t->akind == 1) {
+        if (idx > t->narray + 1) {
+            table_to_boxed(S, t);
+            return 0;
+        }
+        if (value.type == LCRT_INTEGER) {
+            table_ensure_compact(S, t, idx, 1);
+            t->iarray[idx - 1] = value.as.i;
+            return 1;
+        }
+        if (value.type == LCRT_FLOAT) {
+            table_ensure_compact(S, t, t->narray, 2);
+            table_ensure_compact(S, t, idx, 2);
+            t->farray[idx - 1] = value.as.n;
+            return 1;
+        }
+        table_to_boxed(S, t);
+        return 0;
+    }
+    if (t->akind == 2) {
+        if (idx > t->narray + 1) {
+            table_to_boxed(S, t);
+            return 0;
+        }
+        if (value.type == LCRT_INTEGER || value.type == LCRT_FLOAT) {
+            table_ensure_compact(S, t, idx, 2);
+            t->farray[idx - 1] = value.type == LCRT_INTEGER ? (double)value.as.i : value.as.n;
+            return 1;
+        }
+        table_to_boxed(S, t);
+        return 0;
+    }
+    if (t->akind == 3) {
+        if (idx > t->narray + 1) {
+            table_to_boxed(S, t);
+            return 0;
+        }
+        if (value.type == LCRT_STRING) {
+            table_ensure_compact(S, t, idx, 3);
+            t->sarray[idx - 1] = value.as.s;
+            return 1;
+        }
+        table_to_boxed(S, t);
+        return 0;
+    }
+    return 0;
+}
+
 static void table_ensure_array(LcrtState* S, LcrtTable* t, int n) {
+    if (t->akind != 0) table_to_boxed(S, t);
     if (n <= t->narray) return;
     int ncap = t->narray ? t->narray : 4;
     while (ncap < n) ncap *= 2;
@@ -561,6 +789,7 @@ static void table_ensure_array(LcrtState* S, LcrtTable* t, int n) {
         free(t->array);
     }
     t->array = neu;
+    t->acap = ncap;
     note_alloc(S, sizeof(LcrtValue) * (size_t)ncap);
     int old = t->narray;
     t->narray = ncap;
@@ -614,7 +843,7 @@ static LcrtValue call_mm2(LcrtState* S, LcrtValue mm, LcrtValue a, LcrtValue b) 
 
 int lcrt_equal(LcrtState* S, LcrtValue a, LcrtValue b) {
     if (lcrt_rawequal(a, b)) return 1;
-    if (a.type == LCRT_TABLE || b.type == LCRT_TABLE) {
+    if (a.type == LCRT_TABLE || b.type == LCRT_TABLE || a.type == LCRT_USERDATA || b.type == LCRT_USERDATA) {
         LcrtValue mm = meta_field(metatable_of(S, a), "__eq");
         if (mm.type == LCRT_NIL) mm = meta_field(metatable_of(S, b), "__eq");
         if (mm.type == LCRT_FUNCTION) return lcrt_truthy(call_mm2(S, mm, a, b));
@@ -626,7 +855,7 @@ LcrtValue lcrt_rawget(LcrtValue table, LcrtValue key) {
     if (table.type != LCRT_TABLE) return lcrt_nil();
     int idx = 0;
     if (array_index(key, &idx) && idx <= table.as.t->narray) {
-        return table.as.t->array[idx - 1];
+        return table_array_get(table.as.t, idx);
     }
     LcrtPair* p = find_pair(table.as.t, key);
     return p ? p->value : lcrt_nil();
@@ -642,6 +871,7 @@ void lcrt_rawset(LcrtState* S, LcrtValue table, LcrtValue key, LcrtValue value) 
     int idx = 0;
     if (array_index(key, &idx) && (idx <= t->narray || idx == t->narray + 1 || (t->narray == 0 && idx == 1))) {
         maybe_gc(S);
+        if (table_array_set(S, t, idx, value)) return;
         table_ensure_array(S, t, idx);
         t->array[idx - 1] = value;
         return;
@@ -678,6 +908,146 @@ LcrtValue lcrt_gettable(LcrtState* S, LcrtValue table, LcrtValue key) {
     }
     lcrt_error(S, "loop in gettable");
     return lcrt_nil();
+}
+
+long long lcrt_geti_i(LcrtState* S, LcrtValue table, long long key) {
+    LcrtValue v = (table.type == LCRT_TABLE && !table.as.t->meta)
+                      ? lcrt_rawget(table, lcrt_integer(key))
+                      : lcrt_gettable(S, table, lcrt_integer(key));
+    long long i = 0;
+    if (to_integer(v, &i)) return i;
+    lcrt_error(S, "integer expected");
+    return 0;
+}
+
+void lcrt_seti_i(LcrtState* S, LcrtValue table, long long key, long long value) {
+    if (table.type == LCRT_TABLE && !table.as.t->meta) {
+        lcrt_rawset(S, table, lcrt_integer(key), lcrt_integer(value));
+        return;
+    }
+    lcrt_settable(S, table, lcrt_integer(key), lcrt_integer(value));
+}
+
+double lcrt_geti_n(LcrtState* S, LcrtValue table, long long key) {
+    if (table.type == LCRT_TABLE && !table.as.t->meta) {
+        LcrtValue v = lcrt_rawget(table, lcrt_integer(key));
+        if (v.type == LCRT_FLOAT) return v.as.n;
+        if (v.type == LCRT_INTEGER) return (double)v.as.i;
+    }
+    LcrtValue v = lcrt_gettable(S, table, lcrt_integer(key));
+    if (v.type == LCRT_FLOAT) return v.as.n;
+    if (v.type == LCRT_INTEGER) return (double)v.as.i;
+    lcrt_error(S, "number expected");
+    return 0;
+}
+
+void lcrt_seti_n(LcrtState* S, LcrtValue table, long long key, double value) {
+    if (table.type == LCRT_TABLE && !table.as.t->meta) {
+        lcrt_rawset(S, table, lcrt_integer(key), lcrt_float(value));
+        return;
+    }
+    lcrt_settable(S, table, lcrt_integer(key), lcrt_float(value));
+}
+
+void lcrt_seti_s(LcrtState* S, LcrtValue table, long long key, LcrtValue value) {
+    if (table.type == LCRT_TABLE && !table.as.t->meta) {
+        lcrt_rawset(S, table, lcrt_integer(key), value);
+        return;
+    }
+    lcrt_settable(S, table, lcrt_integer(key), value);
+}
+
+static LcrtValue table_geti_raw_or_meta(LcrtState* S, LcrtValue table, long long key) {
+    if (table.type == LCRT_TABLE && !table.as.t->meta) return lcrt_rawget(table, lcrt_integer(key));
+    return lcrt_gettable(S, table, lcrt_integer(key));
+}
+
+/* Buffer growth from Lua 5.4.7 luaL_Buffer (MIT): start at LUAL_BUFFERSIZE, grow by 1.5x. */
+#define LCRT_BUFFSIZE ((int)(16 * sizeof(void*) * sizeof(double)))
+
+typedef struct LcrtBuf {
+    LcrtState* S;
+    char init[LCRT_BUFFSIZE];
+    char* b;
+    size_t n;
+    size_t size;
+} LcrtBuf;
+
+static void buf_init(LcrtBuf* B, LcrtState* S) {
+    B->S = S;
+    B->b = B->init;
+    B->n = 0;
+    B->size = LCRT_BUFFSIZE;
+}
+
+static void buf_prep(LcrtBuf* B, size_t sz) {
+    if (B->size - B->n >= sz) return;
+    if ((size_t)-1 - sz < B->n) lcrt_error(B->S, "buffer too large");
+    size_t newsize = (B->size / 2) * 3;
+    if (newsize < B->n + sz) newsize = B->n + sz;
+    char* nb;
+    if (B->b == B->init) {
+        nb = (char*)xmalloc(newsize);
+        memcpy(nb, B->b, B->n);
+    } else {
+        nb = (char*)realloc(B->b, newsize);
+        if (!nb) lcrt_error(B->S, "not enough memory");
+    }
+    B->b = nb;
+    B->size = newsize;
+}
+
+static void buf_addlstring(LcrtBuf* B, const char* s, size_t l) {
+    if (l == 0) return;
+    buf_prep(B, l);
+    memcpy(B->b + B->n, s, l);
+    B->n += l;
+}
+
+static void buf_addfield(LcrtBuf* B, LcrtValue table, long long i) {
+    LcrtValue v = table_geti_raw_or_meta(B->S, table, i);
+    if (v.type == LCRT_STRING) {
+        buf_addlstring(B, v.as.s->data, v.as.s->len);
+        return;
+    }
+    if (lcrt_is_number(v)) {
+        const char* s = lcrt_tostring(B->S, v);
+        buf_addlstring(B, s, strlen(s));
+        return;
+    }
+    lcrt_error(B->S, "invalid value in table for 'concat'");
+}
+
+static LcrtValue buf_result(LcrtBuf* B) {
+    LcrtValue out = lcrt_string_n(B->S, B->b, B->n);
+    if (B->b != B->init) free(B->b);
+    return out;
+}
+
+LcrtValue lcrt_table_concat(LcrtState* S, LcrtValue table, const char* sep, long long i, long long j) {
+    if (table.type != LCRT_TABLE) {
+        LcrtValue mt = lcrt_getmeta(S, table);
+        if (mt.type != LCRT_TABLE || lcrt_rawget(mt, lcrt_string(S, "__index")).type == LCRT_NIL) {
+            lcrt_error(S, "table expected");
+        }
+    }
+    if (!sep) sep = "";
+    size_t lsep = strlen(sep);
+    LcrtBuf b;
+    buf_init(&b, S);
+    for (; i < j; ++i) {
+        buf_addfield(&b, table, i);
+        buf_addlstring(&b, sep, lsep);
+    }
+    if (i == j) buf_addfield(&b, table, i);
+    return buf_result(&b);
+}
+
+LcrtValue lcrt_table_concatv(LcrtState* S, LcrtValue table, LcrtValue sep, long long i, long long j) {
+    const char* s = "";
+    if (sep.type == LCRT_STRING && sep.as.s) s = sep.as.s->data;
+    else if (sep.type != LCRT_NIL) s = lcrt_tostring(S, sep);
+    return lcrt_table_concat(S, table, s, i, j);
 }
 
 void lcrt_settable(LcrtState* S, LcrtValue table, LcrtValue key, LcrtValue value) {
@@ -865,6 +1235,10 @@ int lcrt_setmeta(LcrtState* S, LcrtValue v, LcrtValue mt) {
     else if (v.type == LCRT_BOOL) S->meta_bool = m;
     else if (v.type == LCRT_NIL) S->meta_nil = m;
     else if (v.type == LCRT_FUNCTION) S->meta_func = m;
+    else if (v.type == LCRT_USERDATA && v.as.u) {
+        if (meta_field(v.as.u->meta, "__metatable").type != LCRT_NIL) lcrt_error(S, "cannot change a protected metatable");
+        v.as.u->meta = m;
+    }
     return 1;
 }
 
@@ -1048,6 +1422,7 @@ const char* lcrt_tostring(LcrtState* S, LcrtValue v) {
         case LCRT_TABLE: return "table";
         case LCRT_FUNCTION: return "function";
         case LCRT_THREAD: return "thread";
+        case LCRT_USERDATA: return "userdata";
     }
     return "?";
 }
@@ -1220,10 +1595,12 @@ void lcrt_print(LcrtState* S, LcrtValue* args, int nargs) {
         if (mm.type == LCRT_FUNCTION) {
             LcrtValue a[1] = {v};
             v = lcrt_call(S, mm, a, 1);
-        } else if (v.type == LCRT_TABLE || v.type == LCRT_FUNCTION || v.type == LCRT_THREAD) {
+        } else if (v.type == LCRT_TABLE || v.type == LCRT_FUNCTION || v.type == LCRT_THREAD || v.type == LCRT_USERDATA) {
             char tmp[64];
-            snprintf(tmp, sizeof(tmp), "%s: %p", lcrt_typename(v),
-                     v.type == LCRT_TABLE ? (void*)v.as.t : v.type == LCRT_FUNCTION ? (void*)v.as.f : (void*)v.as.th);
+            void* p = v.type == LCRT_TABLE ? (void*)v.as.t :
+                      v.type == LCRT_FUNCTION ? (void*)v.as.f :
+                      v.type == LCRT_THREAD ? (void*)v.as.th : (void*)v.as.u;
+            snprintf(tmp, sizeof(tmp), "%s: %p", lcrt_typename(v), p);
             fputs(tmp, stdout);
             continue;
         }
@@ -1234,12 +1611,19 @@ void lcrt_print(LcrtState* S, LcrtValue* args, int nargs) {
 
 /* Conservative GC: mark from globals and scan C stack for heap pointers. */
 static void mark_value(LcrtState* S, LcrtValue v);
+static void mark_userdata(LcrtState* S, LcrtUserdata* u);
 
 static void mark_table(LcrtState* S, LcrtTable* t) {
     if (!t || t->marked) return;
     t->marked = 1;
     if (t->meta) mark_table(S, t->meta);
-    for (int i = 0; i < t->narray; ++i) mark_value(S, t->array[i]);
+    if (t->akind == 0 && t->array) {
+        for (int i = 0; i < t->narray; ++i) mark_value(S, t->array[i]);
+    } else if (t->akind == 3 && t->sarray) {
+        for (int i = 0; i < t->narray; ++i) {
+            if (t->sarray[i]) t->sarray[i]->marked = 1;
+        }
+    }
     for (int i = 0; i < t->nbuckets; ++i) {
         for (LcrtPair* p = t->buckets[i]; p; p = p->next) {
             mark_value(S, p->key);
@@ -1267,6 +1651,14 @@ static void mark_value(LcrtState* S, LcrtValue v) {
     else if (v.type == LCRT_TABLE) mark_table(S, v.as.t);
     else if (v.type == LCRT_FUNCTION) mark_closure(S, v.as.f);
     else if (v.type == LCRT_THREAD) mark_thread(S, v.as.th);
+    else if (v.type == LCRT_USERDATA) mark_userdata(S, v.as.u);
+}
+
+static void mark_userdata(LcrtState* S, LcrtUserdata* u) {
+    if (!u || u->marked) return;
+    u->marked = 1;
+    if (u->meta) mark_table(S, u->meta);
+    for (int i = 0; i < u->nuv; ++i) mark_value(S, u->uv[i]);
 }
 
 static void mark_thread(LcrtState* S, LcrtThread* th) {
@@ -1318,6 +1710,9 @@ static void* host_stack_base(void) {
 
 static void free_table_storage(LcrtTable* t) {
     free(t->array);
+    free(t->iarray);
+    free(t->farray);
+    free(t->sarray);
     for (int i = 0; i < t->nbuckets; ++i) {
         LcrtPair* p = t->buckets[i];
         while (p) {
@@ -1347,6 +1742,7 @@ void lcrt_gc(LcrtState* S) {
     for (LcrtClosure* c = S->closures; c; c = c->next) c->marked = 0;
     for (LcrtUpval* u = S->upvals; u; u = u->next) u->marked = 0;
     for (LcrtThread* th = S->threads; th; th = th->next) th->marked = 0;
+    for (LcrtUserdata* u = S->userdata; u; u = u->next) u->marked = 0;
 
     mark_table(S, S->globals);
     mark_table(S, S->registry);
@@ -1363,6 +1759,7 @@ void lcrt_gc(LcrtState* S) {
         if (S->roots[i]) mark_value(S, *S->roots[i]);
     }
     for (int i = 0; i < 192; ++i) mark_closure(S, S->stdlib[i]);
+    mark_value(S, S->hook);
 
     jmp_buf regs;
     setjmp(regs);
@@ -1373,6 +1770,7 @@ void lcrt_gc(LcrtState* S) {
     for (LcrtClosure* c = S->closures; c; c = c->next) nobj++;
     for (LcrtUpval* u = S->upvals; u; u = u->next) nobj++;
     for (LcrtThread* th = S->threads; th; th = th->next) nobj++;
+    for (LcrtUserdata* u = S->userdata; u; u = u->next) nobj++;
     PtrSet set;
     set.cap = 16;
     while (set.cap < nobj * 2 + 16) set.cap *= 2;
@@ -1383,6 +1781,7 @@ void lcrt_gc(LcrtState* S) {
     for (LcrtClosure* c = S->closures; c; c = c->next) ptrset_add(&set, c);
     for (LcrtUpval* u = S->upvals; u; u = u->next) ptrset_add(&set, u);
     for (LcrtThread* th = S->threads; th; th = th->next) ptrset_add(&set, th);
+    for (LcrtUserdata* u = S->userdata; u; u = u->next) ptrset_add(&set, u);
 
     void* top = NULL;
     top = &top;
@@ -1408,7 +1807,9 @@ void lcrt_gc(LcrtState* S) {
         if (found) continue;
         for (LcrtUpval* u = S->upvals; u; u = u->next) if ((void*)u == cand) { u->marked = 1; mark_value(S, u->v); found = 1; break; }
         if (found) continue;
-        for (LcrtThread* th = S->threads; th; th = th->next) if ((void*)th == cand) { mark_thread(S, th); break; }
+        for (LcrtThread* th = S->threads; th; th = th->next) if ((void*)th == cand) { mark_thread(S, th); found = 1; break; }
+        if (found) continue;
+        for (LcrtUserdata* u = S->userdata; u; u = u->next) if ((void*)u == cand) { mark_userdata(S, u); break; }
     }
     free(set.slots);
 
@@ -1463,11 +1864,32 @@ void lcrt_gc(LcrtState* S) {
         } else thp = &th->next;
     }
 
+    LcrtUserdata** uptr = &S->userdata;
+    while (*uptr) {
+        LcrtUserdata* u = *uptr;
+        if (!u->marked) {
+            *uptr = u->next;
+            if (u->meta) {
+                LcrtValue mm = table_get_cstr(u->meta, "__gc");
+                if (mm.type == LCRT_FUNCTION) {
+                    LcrtValue v = lcrt_nil();
+                    v.type = LCRT_USERDATA;
+                    v.as.u = u;
+                    lcrt_call(S, mm, &v, 1);
+                }
+            }
+            if (u->gc) u->gc(u->ptr);
+            free(u->uv);
+            free(u);
+        } else uptr = &(*uptr)->next;
+    }
+
     size_t live = 0;
     for (LcrtString* s = S->strings; s; s = s->next) live += sizeof(LcrtString) + s->len + 1;
     for (LcrtTable* t = S->tables; t; t = t->next) live += sizeof(LcrtTable) + sizeof(LcrtPair*) * (size_t)t->nbuckets + sizeof(LcrtPair) * (size_t)t->nentries;
     for (LcrtClosure* c = S->closures; c; c = c->next) live += sizeof(LcrtClosure);
-    for (LcrtUpval* u = S->upvals; u; u = u->next) live += sizeof(LcrtUpval);
+    for (LcrtUpval* uv = S->upvals; uv; uv = uv->next) live += sizeof(LcrtUpval);
+    for (LcrtUserdata* u = S->userdata; u; u = u->next) live += sizeof(LcrtUserdata) + u->size;
     S->gc_bytes = live;
     S->gc_thresh = live * 2;
     if (S->gc_thresh < 256 * 1024) S->gc_thresh = 256 * 1024;
@@ -1569,11 +1991,32 @@ void lcrt_close(LcrtState* S) {
 #endif
         free(dead);
     }
+    while (S->userdata) {
+        LcrtUserdata* dead = S->userdata;
+        S->userdata = dead->next;
+        if (dead->gc) dead->gc(dead->ptr);
+        free(dead->uv);
+        free(dead);
+    }
     free(S->intern);
     free(S->roots);
     free(S->tostring_buf);
     free(S);
 }
+
+void lcrt_hook_set(LcrtState* S, LcrtValue hook, const char* mask, int count) {
+    if (!S) return;
+    S->hook = hook;
+    memset(S->hook_mask, 0, sizeof(S->hook_mask));
+    if (mask) strncpy(S->hook_mask, mask, sizeof(S->hook_mask) - 1);
+    S->hook_count = count;
+    S->hook_left = count;
+}
+
+LcrtValue lcrt_hook_get(LcrtState* S) { return S ? S->hook : lcrt_nil(); }
+const char* lcrt_hook_mask(LcrtState* S) { return S ? S->hook_mask : ""; }
+int lcrt_hook_count(LcrtState* S) { return S ? S->hook_count : 0; }
+int lcrt_nframes(LcrtState* S) { return S ? S->nframes : 0; }
 
 LcrtThread* lcrt_current_thread(LcrtState* S) { return S->current_thread; }
 void lcrt_set_current_thread(LcrtState* S, LcrtThread* th) { S->current_thread = th; }
@@ -1597,8 +2040,9 @@ LcrtRet lcrt_next(LcrtState* S, LcrtValue table, LcrtValue key) {
         start_array = t->narray;
     }
     for (int i = start_array; i < t->narray; ++i) {
-        if (t->array[i].type != LCRT_NIL) {
-            LcrtValue out[2] = {lcrt_integer(i + 1), t->array[i]};
+        LcrtValue item = table_array_get(t, i + 1);
+        if (item.type != LCRT_NIL) {
+            LcrtValue out[2] = {lcrt_integer(i + 1), item};
             return lcrt_retn(out, 2);
         }
     }
